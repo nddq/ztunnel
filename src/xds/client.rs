@@ -495,6 +495,18 @@ impl Demander {
 const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
 const MAX_BACKOFF: Duration = Duration::from_secs(15);
 
+// Returns true if tonic made `status` from an HTTP/2 error, such as a stream reset.
+fn is_http2_error(status: &tonic::Status) -> bool {
+    let mut err: &(dyn std::error::Error + 'static) = status;
+    while let Some(source) = err.source() {
+        if source.is::<h2::Error>() {
+            return true;
+        }
+        err = source;
+    }
+    false
+}
+
 impl AdsClient {
     fn is_initial_request_on_demand(r: &DeltaDiscoveryRequest) -> bool {
         !r.resource_names_subscribe.is_empty()
@@ -558,6 +570,9 @@ impl AdsClient {
                         && status.message().contains("transport is closing"))
                     || (status.code() == tonic::Code::Unavailable
                         && status.message().contains("received prior goaway"))
+                    // tonic gives an HTTP/2 error a code other than `Unknown` only when its
+                    // `server` feature is on, and a dependency can turn that feature on.
+                    || is_http2_error(status)
                 {
                     debug!(
                         "XDS client terminated: {}, retrying in {:?}",
@@ -842,6 +857,9 @@ mod tests {
         time::SystemTime,
     };
 
+    use futures::StreamExt;
+    use itertools::Itertools;
+    use prometheus_client::registry::Registry;
     use prost::Message;
     use prost_types::Any;
     use textnonce::TextNonce;
@@ -855,13 +873,15 @@ mod tests {
     use crate::xds::{AUTHORIZATION_TYPE, istio::workload::address::Type as XdsType};
     use workload::Workload;
 
+    use crate::config::RootCert;
     use crate::state::workload::NetworkAddress;
     use crate::state::{DemandProxyState, workload};
     use crate::test_helpers::{
         helpers::{self},
-        test_default_workload,
+        test_config_with_port_xds_addr_and_root_cert, test_default_workload,
         xds::AdsServer,
     };
+    use crate::xds::metrics::ConnectionTermination;
 
     use super::*;
 
@@ -1400,5 +1420,93 @@ mod tests {
         // JSON null
         v = serde_json::json!(());
         assert_eq!(Config::json_to_value(v).kind.unwrap(), NullValue(0));
+    }
+
+    // Runs the client against a server that ends each stream with `end`. Returns the termination
+    // counters after the server ended three streams.
+    async fn terminations(
+        end: fn(&mut h2::SendStream<bytes::Bytes>),
+    ) -> impl Fn(ConnectionTerminationReason) -> u64 {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let validity = Duration::from_secs(100);
+        let certs = tls::mock::generate_test_certs(&addr.ip().into(), Duration::ZERO, validity);
+        let root_cert = RootCert::Static(certs.roots.iter().map(|c| c.as_pem()).join("\n").into());
+        let acceptor = tls::mock::MockServerCertProvider::new(certs);
+        let mut connections = crate::hyper_util::tls_server(acceptor, listener);
+        let (ended_tx, mut ended) = mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            while let Some(socket) = connections.next().await {
+                let ended_tx = ended_tx.clone();
+                tokio::spawn(async move {
+                    let mut connection = h2::server::handshake(socket).await.unwrap();
+                    let mut ping_pong = connection.ping_pong().unwrap();
+                    let (_, mut respond) = connection.accept().await.unwrap().unwrap();
+                    tokio::spawn(async move {
+                        let response = http::Response::builder()
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let mut stream = respond.send_response(response, false).unwrap();
+                        // `send_reset` drops the frames that the stream did not send. Without the
+                        // response, the reset is `Error::Connection` for the client. The
+                        // connection task sends the response before a pong can come.
+                        ping_pong.ping(h2::Ping::opaque()).await.unwrap();
+                        end(&mut stream);
+                        let _ = ended_tx.send(());
+                    });
+                    while connection.accept().await.is_some() {}
+                });
+            }
+        });
+
+        let cfg = test_config_with_port_xds_addr_and_root_cert(
+            80,
+            Some(format!("https://{addr}")),
+            Some(root_cert),
+            None,
+        );
+        let metrics = Metrics::new(&mut Registry::default());
+        let terminations = metrics.connection_terminations.clone();
+        let tls_client_fetcher = Box::new(tls::ControlPlaneAuthentication::RootCert(
+            cfg.xds_root_cert.clone(),
+        ));
+        let (block_tx, _block_rx) = tokio::sync::watch::channel(());
+        let client = tokio::spawn(
+            Config::new(Arc::new(cfg), tls_client_fetcher)
+                .build(metrics, block_tx)
+                .run(),
+        );
+        for _ in 0..3 {
+            tokio::time::timeout(Duration::from_secs(10), ended.recv())
+                .await
+                .expect("the server ends a stream")
+                .unwrap();
+        }
+        client.abort();
+        move |reason| {
+            terminations
+                .get_or_create(&ConnectionTermination { reason })
+                .get()
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_reset_is_a_reconnect() {
+        let count = terminations(|stream| stream.send_reset(h2::Reason::INTERNAL_ERROR)).await;
+        assert!(count(ConnectionTerminationReason::Reconnect) >= 2);
+        assert_eq!(count(ConnectionTerminationReason::Error), 0);
+    }
+
+    #[tokio::test]
+    async fn internal_status_from_the_server_is_an_error() {
+        let count = terminations(|stream| {
+            let mut trailers = http::HeaderMap::new();
+            trailers.insert("grpc-status", (tonic::Code::Internal as i32).into());
+            stream.send_trailers(trailers).unwrap();
+        })
+        .await;
+        assert!(count(ConnectionTerminationReason::Error) >= 2);
+        assert_eq!(count(ConnectionTerminationReason::Reconnect), 0);
     }
 }

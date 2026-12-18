@@ -166,6 +166,9 @@ matches = "0.1"
 test-case = "3.3"
 oid-registry = "0.8"
 rcgen = { version = "0.14", features = ["pem", "x509-parser"] }
+# With the `server` feature, tonic gives an HTTP/2 error a gRPC code other than `Unknown`. The XDS
+# client tests need that mapping.
+tonic = { version = "0.14", default-features = false, features = ["server"] }
 x509-parser = { version = "0.18", default-features = false, features = ["verify"] }
 time = "0.3"
 ctor = "1.0"
