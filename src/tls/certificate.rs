@@ -1094,6 +1094,16 @@ mod test {
         let empty_segment = server(&["spiffe://td/spire/agent//workload"]);
         // The same path in a different trust domain.
         let other_trust_domain = server(&["spiffe://other/spire/agent/k8s_psat/c/node-uid"]);
+        // The correct ID, but a root that the client does not trust signed the certificate.
+        let (key, cert) = crate::tls::mock::generate_test_certs_with_root(
+            &TestIdentity::Uris(vec![agent.into()]),
+            SystemTime::now(),
+            SystemTime::now() + Duration::from_secs(60),
+            None,
+            TEST_ROOT2_KEY,
+        );
+        let other_root =
+            WorkloadCertificate::new(key.as_bytes(), cert.as_bytes(), vec![TEST_ROOT]).unwrap();
         let client = crate::tls::mock::generate_test_certs(
             &TestIdentity::Identity(Identity::from_str("spiffe://td/ns/n/sa/a").unwrap()),
             Duration::ZERO,
@@ -1124,6 +1134,7 @@ mod test {
             (&dot_segment, prefix(), mismatch),
             (&empty_segment, prefix(), mismatch),
             (&other_trust_domain, prefix(), mismatch),
+            (&other_root, prefix(), Some("BadSignature")),
         ]
         .into_iter()
         .enumerate()
