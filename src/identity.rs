@@ -16,6 +16,8 @@ use crate::tls;
 use std::str::Utf8Error;
 use std::sync::Arc;
 
+pub mod broker;
+
 mod caclient;
 pub use caclient::*;
 
